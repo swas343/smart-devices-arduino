@@ -1,18 +1,18 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
+#include "credentials.h"
 
 // ----------------------------------------------------------
 // CONFIG
 // ----------------------------------------------------------
-const char *WIFI_SSID = "###";
-const char *WIFI_PASS = "###";
-const char *MQTT_HOST = "###";
-const int MQTT_PORT = 8883; // Secure port for HiveMQ Cloud
+const char *wifi_ssid = WIFI_SSID;
+const char *wifi_pass = WIFI_PASS;
+const char *mqtt_host = MQTT_HOST;
+const int MQTT_PORT = 8883;
 
-// MQTT Authentication
-const char *MQTT_USERNAME = "###";
-const char *MQTT_PASSWORD = "###";
+const char *mqtt_username = MQTT_USERNAME;
+const char *mqtt_password = MQTT_PASSWORD;
 
 // Number of sockets you want
 #define SOCKET_COUNT 4
@@ -120,7 +120,7 @@ void reconnect()
   {
     Serial.println("Connecting to MQTT...");
 
-    if (client.connect("ESP32_SMART_EXTENSION", MQTT_USERNAME, MQTT_PASSWORD))
+    if (client.connect("ESP32_SMART_EXTENSION", mqtt_username, mqtt_password))
     {
       Serial.println("MQTT connected!");
 
@@ -177,8 +177,8 @@ void setup()
   }
 
   // WiFi connect
-  Serial.printf("Connecting to WiFi %s...\n", WIFI_SSID);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.printf("Connecting to WiFi %s...\n", wifi_ssid);
+  WiFi.begin(wifi_ssid, wifi_pass);
   while (WiFi.status() != WL_CONNECTED)
   {
     delay(500);
@@ -188,7 +188,7 @@ void setup()
 
   // MQTT setup - Configure SSL
   espClient.setInsecure(); // Skip SSL certificate verification (for testing only)
-  client.setServer(MQTT_HOST, MQTT_PORT);
+  client.setServer(mqtt_host, MQTT_PORT);
   client.setCallback(callback);
 }
 
