@@ -216,8 +216,17 @@ void reconnect()
   {
     Serial.println("[MQTT] Connecting...");
     String clientId = String("ESP32_") + deviceId;
+    String willTopic = deviceOnlineTopic();
 
-    if (client.connect(clientId.c_str(), mqtt_username, mqtt_password))
+    if (client.connect(
+          clientId.c_str(),
+          mqtt_username,
+          mqtt_password,
+          willTopic.c_str(),
+          1,
+          true,
+          "offline"
+        ))
     {
       Serial.println("[MQTT] Connected!");
 
