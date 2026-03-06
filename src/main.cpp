@@ -1,66 +1,160 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+#include <time.h>
 #include "credentials.h"
 
 // ----------------------------------------------------------
 // CONFIG
 // ----------------------------------------------------------
-const char *wifi_ssid = WIFI_SSID;
-const char *wifi_pass = WIFI_PASS;
-const char *mqtt_host = MQTT_HOST;
-const int MQTT_PORT = 8883;
-
+const char *wifi_ssid     = WIFI_SSID;
+const char *wifi_pass     = WIFI_PASS;
+const char *mqtt_host     = MQTT_HOST;
+const int   MQTT_PORT     = 8883;
 const char *mqtt_username = MQTT_USERNAME;
 const char *mqtt_password = MQTT_PASSWORD;
+const char *deviceId      = DEVICE_ID;
 
-// Number of sockets you want
 #define SOCKET_COUNT 4
-
-// GPIO mapping (change when you connect real relays)
 int socketPins[SOCKET_COUNT] = {12, 14, 26, 27};
+// Active-low relay: LOW = ON, HIGH = OFF
 
-// Topic base paths
-String controlBase = "esp32/extension/control/";
-String statusBase = "esp32/extension/status/";
-String deviceStatusTopic = "device/status/";
+// ----------------------------------------------------------
+// TOPIC HELPERS
+// Returns String objects built from DEVICE_ID at runtime.
+// ----------------------------------------------------------
+inline String controlTopic(int i)   { return String(deviceId) + "/control/socket"    + (i + 1); }
+inline String statusTopic(int i)    { return String(deviceId) + "/status/socket"     + (i + 1); }
+inline String statusGetTopic(int i) { return String(deviceId) + "/status/get/socket" + (i + 1); }
+inline String deviceOnlineTopic()   { return "device/" + String(deviceId) + "/status";           }
+inline String deviceStatusGetTopic(){ return "device/" + String(deviceId) + "/status/get";       }
+inline String scheduleTopic()       { return String(deviceId) + "/schedule/set";                 }
 
 WiFiClientSecure espClient;
-PubSubClient client(espClient);
+PubSubClient     client(espClient);
+Preferences      prefs;
 
 // ----------------------------------------------------------
-// HELPERS
+// SCHEDULE STRUCT
 // ----------------------------------------------------------
-void publishStatus(int socketIndex, bool state)
+#define MAX_SCHEDULES 32
+
+struct Schedule {
+  int  socketNum;        // 1–4
+  char type[20];         // "repeating_daily" | "one_time"
+  char triggerAt[30];    // "HH:MM" for daily, ISO-8601 for one_time
+  char action[5];        // "on" | "off"
+  bool enabled;
+  bool triggered;        // one_time dedup flag (reset on reboot)
+};
+
+Schedule schedules[MAX_SCHEDULES];
+int      scheduleCount = 0;
+
+unsigned long lastScheduleCheck = 0;
+#define SCHEDULE_CHECK_INTERVAL_MS 30000UL  // check every 30 s
+
+// ----------------------------------------------------------
+// NVS: RELAY STATE
+// ----------------------------------------------------------
+void saveRelayState(int i, bool on)
 {
-  String topic = statusBase + "socket" + String(socketIndex + 1);
-  String payload = state ? "on" : "off";
-  client.publish(topic.c_str(), payload.c_str(), false);
-  Serial.printf("Published socket status: %s → %s\n", topic.c_str(), payload.c_str());
+  prefs.begin("relay", false);
+  String key = "s" + String(i + 1);
+  prefs.putBool(key.c_str(), on);
+  prefs.end();
+  Serial.printf("[NVS] Saved socket%d → %s\n", i + 1, on ? "ON" : "OFF");
 }
 
-void setSocket(int socketIndex, bool turnOn)
+void loadRelayStates()
 {
-  digitalWrite(socketPins[socketIndex], turnOn ? LOW : HIGH);
-
-  // Publish status update
-  publishStatus(socketIndex, turnOn);
+  prefs.begin("relay", true);
+  for (int i = 0; i < SOCKET_COUNT; i++)
+  {
+    String key = "s" + String(i + 1);
+    bool   on  = prefs.getBool(key.c_str(), false);
+    digitalWrite(socketPins[i], on ? LOW : HIGH);
+    Serial.printf("[NVS] Restored socket%d → %s\n", i + 1, on ? "ON" : "OFF");
+  }
+  prefs.end();
 }
 
-void publishDeviceStatus()
+// ----------------------------------------------------------
+// NVS: SCHEDULES
+// ----------------------------------------------------------
+void saveSchedulesToNVS(const String &json)
 {
-  String status = "online";
-  if (WiFi.status() != WL_CONNECTED)
+  prefs.begin("sched", false);
+  prefs.putString("json", json.c_str());
+  prefs.end();
+  Serial.println("[NVS] Schedules saved.");
+}
+
+String loadSchedulesFromNVS()
+{
+  prefs.begin("sched", true);
+  String json = prefs.getString("json", "[]");
+  prefs.end();
+  return json;
+}
+
+// ----------------------------------------------------------
+// SCHEDULE PARSING
+// ----------------------------------------------------------
+void parseSchedules(const String &json)
+{
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, json);
+  if (err)
   {
-    status = "offline";
-  }
-  else if (!client.connected())
-  {
-    status = "offline";
+    Serial.printf("[Schedule] Parse error: %s\n", err.c_str());
+    return;
   }
 
-  client.publish(deviceStatusTopic.c_str(), status.c_str(), false);
-  Serial.printf("Published device status: %s → %s\n", deviceStatusTopic.c_str(), status.c_str());
+  JsonArray arr  = doc.as<JsonArray>();
+  scheduleCount  = 0;
+
+  for (JsonObject item : arr)
+  {
+    if (scheduleCount >= MAX_SCHEDULES) break;
+    Schedule &s = schedules[scheduleCount];
+    s.socketNum = item["socketNumber"] | 0;
+    strlcpy(s.type,      item["type"]      | "", sizeof(s.type));
+    strlcpy(s.triggerAt, item["triggerAt"] | "", sizeof(s.triggerAt));
+    strlcpy(s.action,    item["action"]    | "", sizeof(s.action));
+    s.enabled   = item["enabled"] | true;
+    s.triggered = false;   // always reset on reparse
+    scheduleCount++;
+  }
+
+  Serial.printf("[Schedule] Loaded %d schedule(s).\n", scheduleCount);
+}
+
+// ----------------------------------------------------------
+// MQTT PUBLISH HELPERS
+// ----------------------------------------------------------
+void publishStatus(int i, bool on)
+{
+  String topic   = statusTopic(i);
+  const char *pl = on ? "on" : "off";
+  client.publish(topic.c_str(), pl, true);   // retain = true
+  Serial.printf("[MQTT] Published %s → %s\n", topic.c_str(), pl);
+}
+
+void setSocket(int i, bool turnOn)
+{
+  digitalWrite(socketPins[i], turnOn ? LOW : HIGH);
+  saveRelayState(i, turnOn);
+  publishStatus(i, turnOn);
+}
+
+void publishDeviceStatus(bool online)
+{
+  String topic = deviceOnlineTopic();
+  client.publish(topic.c_str(), online ? "online" : "offline", true);
+  Serial.printf("[MQTT] Published %s → %s\n", topic.c_str(), online ? "online" : "offline");
 }
 
 // ----------------------------------------------------------
@@ -69,95 +163,151 @@ void publishDeviceStatus()
 void callback(char *topic, byte *payload, unsigned int length)
 {
   String msg;
-  for (unsigned int i = 0; i < length; i++)
-    msg += (char)payload[i];
-
-  Serial.printf("MQTT IN → %s : %s\n", topic, msg.c_str());
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  Serial.printf("[MQTT] IN → %s : %s\n", topic, msg.c_str());
 
   String t = String(topic);
 
-  // Handle device status request
-  if (t == deviceStatusTopic + "get")
+  // ---- Device status request
+  if (t == deviceStatusGetTopic())
   {
-    publishDeviceStatus();
+    publishDeviceStatus(true);
     return;
   }
 
-  // Handle individual socket status requests
+  // ---- Individual socket status requests
   for (int i = 0; i < SOCKET_COUNT; i++)
   {
-    String statusRequestTopic = statusBase + "get/socket" + String(i + 1);
-    if (t == statusRequestTopic)
+    if (t == statusGetTopic(i))
     {
-      // Read current socket state and publish it
-      bool currentState = digitalRead(socketPins[i]);
-      publishStatus(i, !currentState);
+      bool on = (digitalRead(socketPins[i]) == LOW);
+      publishStatus(i, on);
       return;
     }
   }
 
-  // Check which socket control was targeted
+  // ---- Schedule update
+  if (t == scheduleTopic())
+  {
+    parseSchedules(msg);
+    saveSchedulesToNVS(msg);
+    Serial.println("[Schedule] Updated from MQTT and saved to NVS.");
+    return;
+  }
+
+  // ---- Socket control
   for (int i = 0; i < SOCKET_COUNT; i++)
   {
-    String expectedTopic = controlBase + "socket" + String(i + 1);
-
-    if (t == expectedTopic)
+    if (t == controlTopic(i))
     {
-      if (msg == "ON")
-        setSocket(i, true);
-      if (msg == "OFF")
-        setSocket(i, false);
+      if (msg == "ON")  setSocket(i, true);
+      if (msg == "OFF") setSocket(i, false);
+      return;
     }
   }
 }
 
 // ----------------------------------------------------------
-// ENSURE MQTT CONNECTION
+// MQTT RECONNECT
 // ----------------------------------------------------------
 void reconnect()
 {
   while (!client.connected())
   {
-    Serial.println("Connecting to MQTT...");
+    Serial.println("[MQTT] Connecting...");
+    String clientId = String("ESP32_") + deviceId;
 
-    if (client.connect("ESP32_SMART_EXTENSION", mqtt_username, mqtt_password))
+    if (client.connect(clientId.c_str(), mqtt_username, mqtt_password))
     {
-      Serial.println("MQTT connected!");
+      Serial.println("[MQTT] Connected!");
 
-      // Publish online status
-      client.publish(deviceStatusTopic.c_str(), "online", false);
-      Serial.println("Published online status");
+      publishDeviceStatus(true);
 
-      // Publish initial socket statuses
+      // Publish retained socket states
       for (int i = 0; i < SOCKET_COUNT; i++)
       {
-        bool currentState = digitalRead(socketPins[i]);
-        publishStatus(i, !currentState);
+        bool on = (digitalRead(socketPins[i]) == LOW);
+        publishStatus(i, on);
       }
 
-      // Subscribe to all socket control topics
+      // Subscribe to control topics (QoS 1)
       for (int i = 0; i < SOCKET_COUNT; i++)
       {
-        String subTopic = controlBase + "socket" + String(i + 1);
-        client.subscribe(subTopic.c_str());
-        Serial.printf("Subscribed → %s\n", subTopic.c_str());
-
-        // Subscribe to status request topics
-        String statusRequestTopic = statusBase + "get/socket" + String(i + 1);
-        client.subscribe(statusRequestTopic.c_str());
-        Serial.printf("Subscribed → %s\n", statusRequestTopic.c_str());
+        client.subscribe(controlTopic(i).c_str(),   1);
+        client.subscribe(statusGetTopic(i).c_str(), 1);
+        Serial.printf("[MQTT] Subscribed → %s\n", controlTopic(i).c_str());
       }
-
-      // Subscribe to device status request topic
-      client.subscribe("device/status/get");
-      Serial.println("Subscribed → device/status/get");
+      client.subscribe(deviceStatusGetTopic().c_str(), 1);
+      client.subscribe(scheduleTopic().c_str(),         1);
+      Serial.println("[MQTT] All subscriptions active.");
     }
     else
     {
-      Serial.print("MQTT failed, rc=");
-      Serial.print(client.state());
-      Serial.println(" retrying in 2 seconds");
+      Serial.printf("[MQTT] Failed rc=%d — retry in 2 s\n", client.state());
       delay(2000);
+    }
+  }
+}
+
+// ----------------------------------------------------------
+// SCHEDULE CHECKER  (called every SCHEDULE_CHECK_INTERVAL_MS)
+// ----------------------------------------------------------
+void checkSchedules()
+{
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo))
+  {
+    Serial.println("[Schedule] NTP time not available yet.");
+    return;
+  }
+
+  char nowHHMM[6];
+  snprintf(nowHHMM, sizeof(nowHHMM), "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+
+  char nowDate[11];
+  snprintf(nowDate, sizeof(nowDate), "%04d-%02d-%02d",
+           timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday);
+
+  for (int i = 0; i < scheduleCount; i++)
+  {
+    Schedule &s = schedules[i];
+    if (!s.enabled) continue;
+    if (s.socketNum < 1 || s.socketNum > SOCKET_COUNT) continue;
+
+    bool fire = false;
+
+    if (strcmp(s.type, "repeating_daily") == 0)
+    {
+      fire = (strcmp(s.triggerAt, nowHHMM) == 0);
+    }
+    else if (strcmp(s.type, "one_time") == 0 && !s.triggered)
+    {
+      // triggerAt is ISO-8601 like "2026-02-27T08:00:00.000Z"
+      // Extract date (chars 0-9) and time HH:MM (chars 11-15) from the T-split
+      char schedDate[11] = {};
+      char schedHHMM[6]  = {};
+      strncpy(schedDate, s.triggerAt, 10);
+      schedDate[10] = '\0';
+
+      const char *tPtr = strchr(s.triggerAt, 'T');
+      if (tPtr && strlen(tPtr) >= 6)
+      {
+        strncpy(schedHHMM, tPtr + 1, 5);
+        schedHHMM[5] = '\0';
+        fire = (strcmp(schedDate, nowDate) == 0 && strcmp(schedHHMM, nowHHMM) == 0);
+      }
+    }
+
+    if (fire)
+    {
+      bool turnOn = (strcmp(s.action, "on") == 0);
+      Serial.printf("[Schedule] Firing → socket%d %s\n", s.socketNum, s.action);
+      setSocket(s.socketNum - 1, turnOn);
+
+      if (strcmp(s.type, "one_time") == 0)
+      {
+        s.triggered = true;   // won't fire again this boot
+      }
     }
   }
 }
@@ -168,28 +318,41 @@ void reconnect()
 void setup()
 {
   Serial.begin(115200);
+  Serial.printf("\n[Boot] Device ID: %s\n", deviceId);
 
-  // Init GPIOs
+  // Init GPIOs — all relays OFF (HIGH = inactive for active-low relays)
   for (int i = 0; i < SOCKET_COUNT; i++)
   {
     pinMode(socketPins[i], OUTPUT);
-    digitalWrite(socketPins[i], HIGH); // all sockets OFF
+    digitalWrite(socketPins[i], HIGH);
   }
 
-  // WiFi connect
-  Serial.printf("Connecting to WiFi %s...\n", wifi_ssid);
+  // Connect WiFi
+  Serial.printf("[WiFi] Connecting to %s ...\n", wifi_ssid);
   WiFi.begin(wifi_ssid, wifi_pass);
   while (WiFi.status() != WL_CONNECTED)
   {
     delay(500);
     Serial.print(".");
   }
-  Serial.println("\nWiFi connected!");
+  Serial.printf("\n[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
 
-  // MQTT setup - Configure SSL
-  espClient.setInsecure(); // Skip SSL certificate verification (for testing only)
+  // Sync NTP time
+  configTime(UTC_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
+  Serial.println("[NTP] Sync started...");
+
+  // Restore relay states from NVS (do this AFTER GPIO init, BEFORE MQTT connects)
+  loadRelayStates();
+
+  // Restore schedules from NVS
+  String savedSchedules = loadSchedulesFromNVS();
+  parseSchedules(savedSchedules);
+
+  // MQTT setup
+  espClient.setInsecure();                     // TLS without cert verification
   client.setServer(mqtt_host, MQTT_PORT);
   client.setCallback(callback);
+  client.setBufferSize(4096);                  // larger buffer for schedule JSON
 }
 
 // ----------------------------------------------------------
@@ -197,9 +360,13 @@ void setup()
 // ----------------------------------------------------------
 void loop()
 {
-  if (!client.connected())
-  {
-    reconnect();
-  }
+  if (!client.connected()) reconnect();
   client.loop();
+
+  unsigned long now = millis();
+  if (now - lastScheduleCheck >= SCHEDULE_CHECK_INTERVAL_MS)
+  {
+    lastScheduleCheck = now;
+    checkSchedules();
+  }
 }
