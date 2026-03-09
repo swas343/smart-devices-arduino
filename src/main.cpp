@@ -9,8 +9,6 @@
 // ----------------------------------------------------------
 // CONFIG
 // ----------------------------------------------------------
-const char *wifi_ssid     = WIFI_SSID;
-const char *wifi_pass     = WIFI_PASS;
 const char *mqtt_host     = MQTT_HOST;
 const int   MQTT_PORT     = 8883;
 const char *mqtt_username = MQTT_USERNAME;
@@ -35,6 +33,79 @@ inline String scheduleTopic()       { return String(deviceId) + "/schedule/set";
 WiFiClientSecure espClient;
 PubSubClient     client(espClient);
 Preferences      prefs;
+
+int findBestKnownNetwork()
+{
+  int scanCount = WiFi.scanNetworks();
+  if (scanCount <= 0)
+  {
+    Serial.println("[WiFi] No networks found during scan.");
+    return -1;
+  }
+
+  int bestCredentialIndex = -1;
+  int bestRssi = -1000;
+
+  for (int i = 0; i < scanCount; i++)
+  {
+    String scannedSsid = WiFi.SSID(i);
+    int scannedRssi = WiFi.RSSI(i);
+
+    for (size_t j = 0; j < WIFI_CREDENTIAL_COUNT; j++)
+    {
+      if (scannedSsid == WIFI_CREDENTIALS[j].ssid && scannedRssi > bestRssi)
+      {
+        bestRssi = scannedRssi;
+        bestCredentialIndex = (int)j;
+      }
+    }
+  }
+
+  WiFi.scanDelete();
+  return bestCredentialIndex;
+}
+
+bool connectBestKnownWiFi()
+{
+  const int maxSelectionAttempts = 5;
+
+  for (int attempt = 1; attempt <= maxSelectionAttempts; attempt++)
+  {
+    int selectedIndex = findBestKnownNetwork();
+    if (selectedIndex < 0)
+    {
+      Serial.printf("[WiFi] No known SSID found (attempt %d/%d).\n", attempt, maxSelectionAttempts);
+      delay(1500);
+      continue;
+    }
+
+    const char *ssid = WIFI_CREDENTIALS[selectedIndex].ssid;
+    const char *password = WIFI_CREDENTIALS[selectedIndex].password;
+
+    Serial.printf("[WiFi] Connecting to strongest known SSID: %s\n", ssid);
+    WiFi.begin(ssid, password);
+
+    unsigned long startedAt = millis();
+    const unsigned long connectTimeoutMs = 15000;
+    while (WiFi.status() != WL_CONNECTED && millis() - startedAt < connectTimeoutMs)
+    {
+      delay(500);
+      Serial.print(".");
+    }
+
+    if (WiFi.status() == WL_CONNECTED)
+    {
+      Serial.printf("\n[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+      return true;
+    }
+
+    Serial.printf("\n[WiFi] Failed to connect to %s\n", ssid);
+    WiFi.disconnect();
+    delay(1000);
+  }
+
+  return false;
+}
 
 // ----------------------------------------------------------
 // SCHEDULE STRUCT
@@ -336,15 +407,12 @@ void setup()
     digitalWrite(socketPins[i], HIGH);
   }
 
-  // Connect WiFi
-  Serial.printf("[WiFi] Connecting to %s ...\n", wifi_ssid);
-  WiFi.begin(wifi_ssid, wifi_pass);
-  while (WiFi.status() != WL_CONNECTED)
+  WiFi.mode(WIFI_STA);
+  while (!connectBestKnownWiFi())
   {
-    delay(500);
-    Serial.print(".");
+    Serial.println("[WiFi] Retrying known-network selection...");
+    delay(2000);
   }
-  Serial.printf("\n[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
 
   // Sync NTP time
   configTime(UTC_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
@@ -369,6 +437,17 @@ void setup()
 // ----------------------------------------------------------
 void loop()
 {
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    Serial.println("[WiFi] Disconnected. Reconnecting to strongest known network...");
+    client.disconnect();
+    while (!connectBestKnownWiFi())
+    {
+      Serial.println("[WiFi] Reconnect retry...");
+      delay(2000);
+    }
+  }
+
   if (!client.connected()) reconnect();
   client.loop();
 
