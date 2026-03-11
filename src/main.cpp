@@ -9,8 +9,6 @@
 // ----------------------------------------------------------
 // CONFIG
 // ----------------------------------------------------------
-const char *wifi_ssid     = WIFI_SSID;
-const char *wifi_pass     = WIFI_PASS;
 const char *mqtt_host     = MQTT_HOST;
 const int   MQTT_PORT     = 8883;
 const char *mqtt_username = MQTT_USERNAME;
@@ -36,6 +34,79 @@ WiFiClientSecure espClient;
 PubSubClient     client(espClient);
 Preferences      prefs;
 
+int findBestKnownNetwork()
+{
+  int scanCount = WiFi.scanNetworks();
+  if (scanCount <= 0)
+  {
+    Serial.println("[WiFi] No networks found during scan.");
+    return -1;
+  }
+
+  int bestCredentialIndex = -1;
+  int bestRssi = -1000;
+
+  for (int i = 0; i < scanCount; i++)
+  {
+    String scannedSsid = WiFi.SSID(i);
+    int scannedRssi = WiFi.RSSI(i);
+
+    for (size_t j = 0; j < WIFI_CREDENTIAL_COUNT; j++)
+    {
+      if (scannedSsid == WIFI_CREDENTIALS[j].ssid && scannedRssi > bestRssi)
+      {
+        bestRssi = scannedRssi;
+        bestCredentialIndex = (int)j;
+      }
+    }
+  }
+
+  WiFi.scanDelete();
+  return bestCredentialIndex;
+}
+
+bool connectBestKnownWiFi()
+{
+  const int maxSelectionAttempts = 5;
+
+  for (int attempt = 1; attempt <= maxSelectionAttempts; attempt++)
+  {
+    int selectedIndex = findBestKnownNetwork();
+    if (selectedIndex < 0)
+    {
+      Serial.printf("[WiFi] No known SSID found (attempt %d/%d).\n", attempt, maxSelectionAttempts);
+      delay(1500);
+      continue;
+    }
+
+    const char *ssid = WIFI_CREDENTIALS[selectedIndex].ssid;
+    const char *password = WIFI_CREDENTIALS[selectedIndex].password;
+
+    Serial.printf("[WiFi] Connecting to strongest known SSID: %s\n", ssid);
+    WiFi.begin(ssid, password);
+
+    unsigned long startedAt = millis();
+    const unsigned long connectTimeoutMs = 15000;
+    while (WiFi.status() != WL_CONNECTED && millis() - startedAt < connectTimeoutMs)
+    {
+      delay(500);
+      Serial.print(".");
+    }
+
+    if (WiFi.status() == WL_CONNECTED)
+    {
+      Serial.printf("\n[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+      return true;
+    }
+
+    Serial.printf("\n[WiFi] Failed to connect to %s\n", ssid);
+    WiFi.disconnect();
+    delay(1000);
+  }
+
+  return false;
+}
+
 // ----------------------------------------------------------
 // SCHEDULE STRUCT
 // ----------------------------------------------------------
@@ -55,6 +126,11 @@ int      scheduleCount = 0;
 
 unsigned long lastScheduleCheck = 0;
 #define SCHEDULE_CHECK_INTERVAL_MS 30000UL  // check every 30 s
+
+unsigned long reconnectLastAttempt    = 0;
+unsigned long wifiReconnectLastAttempt = 0;
+#define RECONNECT_INTERVAL_MS      5000UL
+#define WIFI_RECONNECT_INTERVAL_MS 10000UL
 
 // ----------------------------------------------------------
 // NVS: RELAY STATE
@@ -208,53 +284,55 @@ void callback(char *topic, byte *payload, unsigned int length)
 }
 
 // ----------------------------------------------------------
-// MQTT RECONNECT
+// MQTT RECONNECT  (non-blocking — call every loop() iteration)
 // ----------------------------------------------------------
 void reconnect()
 {
-  while (!client.connected())
+  if (client.connected()) return;
+
+  unsigned long now = millis();
+  if (now - reconnectLastAttempt < RECONNECT_INTERVAL_MS) return;
+  reconnectLastAttempt = now;
+
+  Serial.println("[MQTT] Connecting...");
+  String clientId  = String("ESP32_") + deviceId;
+  String willTopic = deviceOnlineTopic();
+
+  if (client.connect(
+        clientId.c_str(),
+        mqtt_username,
+        mqtt_password,
+        willTopic.c_str(),
+        1,
+        true,
+        "offline"
+      ))
   {
-    Serial.println("[MQTT] Connecting...");
-    String clientId = String("ESP32_") + deviceId;
-    String willTopic = deviceOnlineTopic();
+    Serial.println("[MQTT] Connected!");
 
-    if (client.connect(
-          clientId.c_str(),
-          mqtt_username,
-          mqtt_password,
-          willTopic.c_str(),
-          1,
-          true,
-          "offline"
-        ))
+    publishDeviceStatus(true);
+
+    // Publish retained socket states
+    for (int i = 0; i < SOCKET_COUNT; i++)
     {
-      Serial.println("[MQTT] Connected!");
-
-      publishDeviceStatus(true);
-
-      // Publish retained socket states
-      for (int i = 0; i < SOCKET_COUNT; i++)
-      {
-        bool on = (digitalRead(socketPins[i]) == LOW);
-        publishStatus(i, on);
-      }
-
-      // Subscribe to control topics (QoS 1)
-      for (int i = 0; i < SOCKET_COUNT; i++)
-      {
-        client.subscribe(controlTopic(i).c_str(),   1);
-        client.subscribe(statusGetTopic(i).c_str(), 1);
-        Serial.printf("[MQTT] Subscribed → %s\n", controlTopic(i).c_str());
-      }
-      client.subscribe(deviceStatusGetTopic().c_str(), 1);
-      client.subscribe(scheduleTopic().c_str(),         1);
-      Serial.println("[MQTT] All subscriptions active.");
+      bool on = (digitalRead(socketPins[i]) == LOW);
+      publishStatus(i, on);
     }
-    else
+
+    // Subscribe to control topics (QoS 1)
+    for (int i = 0; i < SOCKET_COUNT; i++)
     {
-      Serial.printf("[MQTT] Failed rc=%d — retry in 2 s\n", client.state());
-      delay(2000);
+      client.subscribe(controlTopic(i).c_str(),   1);
+      client.subscribe(statusGetTopic(i).c_str(), 1);
+      Serial.printf("[MQTT] Subscribed → %s\n", controlTopic(i).c_str());
     }
+    client.subscribe(deviceStatusGetTopic().c_str(), 1);
+    client.subscribe(scheduleTopic().c_str(),         1);
+    Serial.println("[MQTT] All subscriptions active.");
+  }
+  else
+  {
+    Serial.printf("[MQTT] Failed rc=%d — retry in %lu ms\n", client.state(), RECONNECT_INTERVAL_MS);
   }
 }
 
@@ -336,15 +414,12 @@ void setup()
     digitalWrite(socketPins[i], HIGH);
   }
 
-  // Connect WiFi
-  Serial.printf("[WiFi] Connecting to %s ...\n", wifi_ssid);
-  WiFi.begin(wifi_ssid, wifi_pass);
-  while (WiFi.status() != WL_CONNECTED)
+  WiFi.mode(WIFI_STA);
+  while (!connectBestKnownWiFi())
   {
-    delay(500);
-    Serial.print(".");
+    Serial.println("[WiFi] Retrying known-network selection...");
+    delay(2000);
   }
-  Serial.printf("\n[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
 
   // Sync NTP time
   configTime(UTC_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
@@ -362,6 +437,7 @@ void setup()
   client.setServer(mqtt_host, MQTT_PORT);
   client.setCallback(callback);
   client.setBufferSize(4096);                  // larger buffer for schedule JSON
+  client.setKeepAlive(60);                     // 60 s keepalive → broker tolerates 90 s of silence
 }
 
 // ----------------------------------------------------------
@@ -369,7 +445,20 @@ void setup()
 // ----------------------------------------------------------
 void loop()
 {
-  if (!client.connected()) reconnect();
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    unsigned long now = millis();
+    if (now - wifiReconnectLastAttempt >= WIFI_RECONNECT_INTERVAL_MS)
+    {
+      Serial.println("[WiFi] Disconnected. Attempting reconnect...");
+      client.disconnect();
+      wifiReconnectLastAttempt = now;
+      connectBestKnownWiFi();   // one attempt; if it fails we retry next gate window
+    }
+    return;   // skip MQTT work until WiFi is back
+  }
+
+  reconnect();   // non-blocking — returns immediately if not yet time to retry
   client.loop();
 
   unsigned long now = millis();
